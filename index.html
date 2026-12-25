@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crypto trade PnL estimator</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f6f8;--card:#fff;--ink:#14212b;--mute:#566673;--line:#cfd9e0;--acc:#1d5fa8}
+@media(prefers-color-scheme:dark){:root{--bg:#101b24;--card:#172531;--ink:#e8eff4;--mute:#a3b4c1;--line:#314553;--acc:#77b5f2}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI",system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:24px 16px}
+h1{font-size:2rem;line-height:1.2;margin:0}h2{margin:40px 0 12px;font-size:1.3rem}
+p{color:var(--mute);max-width:70ch}a{color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+label{font-size:.85rem;color:var(--mute)}
+input,select{box-sizing:border-box;width:100%;padding:8px;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--ink);font:inherit}
+button{margin-top:16px;padding:10px 22px;border:0;border-radius:4px;background:var(--acc);color:var(--bg);font:600 1rem inherit;cursor:pointer}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;background:var(--card)}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left}
+.bar{height:8px;background:var(--acc)}
+</style>
+</head>
+<body>
+<main>
+<h1>Crypto trade PnL estimator</h1>
+<p>Enter the details of a trade and six regression models each estimate its closed profit or loss. These are estimates from trade details, not forecasts of future profit.</p>
+
+<h2>Try a trade</h2>
+<form id="f"><div class="grid" id="fields"></div><button>Estimate PnL</button></form>
+<p id="status" role="status"></p>
+<div class="wrap"><table><thead><tr><th>Model</th><th>Estimated closed PnL</th></tr></thead><tbody id="out"></tbody></table></div>
+
+<h2>Original results</h2>
+<p>From my original Colab notebooks. Errors are on the log-transformed scale.</p>
+<div class="wrap"><table>
+<tr><th>Model</th><th>Train MSE</th><th>Test MSE</th><th>Train R²</th><th>Test R²</th></tr>
+<tr><td>Gradient Boosting</td><td>0.010</td><td>0.332</td><td>0.998</td><td>0.926</td></tr>
+<tr><td>XGBoost</td><td>0.003</td><td>0.347</td><td>0.999</td><td>0.922</td></tr>
+<tr><td>Random Forest</td><td>0.156</td><td>0.469</td><td>0.965</td><td>0.898</td></tr>
+<tr><td>CatBoost</td><td>0.289</td><td>0.511</td><td>0.936</td><td>0.885</td></tr>
+<tr><td>Linear Regression</td><td>3.299</td><td>3.435</td><td>0.260</td><td>0.254</td></tr>
+</table></div>
+
+<h2>Live demo models</h2>
+<p>These are smaller copies that can run in your browser, so their scores differ.</p>
+<div class="wrap"><table id="live"></table></div>
+<div id="imp"></div>
+
+<h2>What I did</h2>
+<p>Cleaned 167,857 trade records, log-transformed skewed values, joined the Fear and Greed Index by date, built time and order features, explored the data with plots, and compared regression models in Python with pandas, scikit-learn, XGBoost and CatBoost.</p>
+
+<h2>What I would improve</h2>
+<ul>
+<li>Use the same train/test split for every model, so the comparison is fair.</li>
+<li>Keep fills from the same order together. A random split can put them in both train and test and inflate scores.</li>
+<li>Remove the duplicate coin frequency column.</li>
+<li>Fix the feature importance labels, which included the target column name.</li>
+<li>Tune tree depth with cross-validation to reduce overfitting.</li>
+</ul>
+
+<h2>About me</h2>
+<p id="about"></p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js"></script>
+<script>
+// Edit these
+const ME = {name:"Your name", skills:"Python, pandas, scikit-learn, data visualisation",
+  github:"https://github.com/your-username", linkedin:"https://linkedin.com/in/your-profile"};
+
+const MODELS = {linear_regression:"Linear Regression", random_forest:"Random Forest", adaboost:"AdaBoost",
+  gradient_boosting:"Gradient Boosting", xgboost:"XGBoost", catboost:"CatBoost"};
+const DIRS = ["Auto-Deleveraging","Buy","Close Long","Close Short","Liquidated Isolated Short","Long > Short","Open Long","Open Short","Sell","Settlement","Short > Long","Spot Dust Conversion"];
+const MOODS = ["Extreme Fear","Extreme Greed","Fear","Greed","Neutral"];
+const $ = id => document.getElementById(id);
+let info = null;
+const sessions = {};
+
+const about = $("about");
+about.textContent = ME.name + ". Skills: " + ME.skills + ". ";
+for (const [text, url] of [["GitHub", ME.github], ["LinkedIn", ME.linkedin]]) {
+  const a = document.createElement("a"); a.href = url; a.textContent = text; about.append(a, " ");
+}
+
+function field(id, label, value, options) {
+  const box = document.createElement("label"); box.textContent = label;
+  const el = document.createElement(options ? "select" : "input");
+  el.id = id;
+  if (options) options.forEach(([text, v]) => el.add(new Option(text, v)));
+  else { el.type = id === "when" ? "datetime-local" : "number"; el.step = id === "when" ? "60" : "any"; el.required = true; }
+  el.value = value; box.append(el); $("fields").append(box);
+}
+
+function buildForm() {
+  const coins = Object.entries(info?.coin_frequency || {});
+  if (coins.length) field("coin", "Coin", coins[0][1], coins);
+  else field("coin", "Coin frequency (0 to 1)", 0.141991);
+  field("price", "Execution price", 7.977);
+  field("tokens", "Size in tokens", 986.87);
+  field("usd", "Size in USD", 7872.2);
+  field("start", "Start position", 0);
+  field("fee", "Fee", 0.345);
+  field("count", "Fills in this order", 11);
+  field("fg", "Fear and Greed value (0 to 100)", 70);
+  field("when", "Date and time (IST)", "2024-02-12T22:00");
+  field("side", "Side", 1, [["Buy", 1], ["Sell", 0]]);
+  field("crossed", "Crossed", 1, [["Yes", 1], ["No", 0]]);
+  field("dir", "Direction", "Buy", DIRS.map(d => [d, d]));
+  field("mood", "Market sentiment", "Greed", MOODS.map(d => [d, d]));
+}
+
+// Same transforms as the cleaning notebook
+const slog = v => Math.sign(v) * Math.log1p(Math.abs(v));
+const unlog = v => Math.sign(v) * Math.expm1(Math.abs(v));
+
+function features() {
+  const n = id => Number($(id).value);
+  const d = new Date($("when").value);
+  const day = (d.getDay() + 6) % 7;
+  const coin = n("coin");
+  const match = Object.entries(info.coin_freq_column || {}).find(([k]) => Math.abs(Number(k) - coin) < 1e-12);
+  const row = {"Coin": coin, "Coin_freq": match ? match[1] : coin,
+    "Execution Price": slog(n("price")), "Size Tokens": slog(n("tokens")), "Size USD": slog(n("usd")),
+    "Start Position": slog(n("start")), "Fee": slog(n("fee")), "Side": n("side"), "Crossed": n("crossed"),
+    "Odr_count": n("count"), "value": n("fg"), "Year": d.getFullYear(), "Month": d.getMonth() + 1,
+    "Day": d.getDate(), "Hour": d.getHours(), "Weekday": day, "Weekend": day >= 5 ? 1 : 0};
+  DIRS.forEach(x => row["Direction_" + x] = $("dir").value === x ? 1 : 0);
+  MOODS.forEach(x => row["classification_" + x] = $("mood").value === x ? 1 : 0);
+  return Float32Array.from(info.columns, c => row[c]);
+}
+
+$("f").onsubmit = async e => {
+  e.preventDefault();
+  if (!info) { $("status").textContent = "Model files are missing. Upload the web_models folder next to this page."; return; }
+  const data = features();
+  $("status").textContent = "Running models…";
+  $("out").textContent = "";
+  for (const [key, label] of Object.entries(MODELS)) {
+    const cell = $("out").insertRow();
+    cell.insertCell().textContent = label;
+    const result = cell.insertCell();
+    try {
+      const s = sessions[key] ||= await ort.InferenceSession.create(`web_models/${key}.onnx`);
+      const res = await s.run({[s.inputNames[0]]: new ort.Tensor("float32", data, [1, data.length])});
+      result.textContent = unlog(res[s.outputNames[0]].data[0]).toFixed(2);
+    } catch (err) {
+      console.error(err);
+      result.textContent = "Could not run this model";
+    }
+  }
+  $("status").textContent = "Done.";
+};
+
+function showScores() {
+  const rows = Object.entries(info.scores).map(([k, s]) =>
+    `<tr><td>${MODELS[k]}</td><td>${s.test_mse.toFixed(3)}</td><td>${s.train_r2.toFixed(3)}</td><td>${s.test_r2.toFixed(3)}</td></tr>`);
+  $("live").innerHTML = "<tr><th>Model</th><th>Test MSE</th><th>Train R²</th><th>Test R²</th></tr>" + rows.join("");
+  const top = Object.entries(info.importance).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  $("imp").innerHTML = "<h2>What Random Forest relies on</h2>" + top.map(([name, v]) =>
+    `<div>${name} (${(v * 100).toFixed(1)}%)<div class="bar" style="width:${v / top[0][1] * 100}%"></div></div>`).join("");
+}
+
+fetch("web_models/info.json")
+  .then(r => { if (!r.ok) throw new Error(); return r.json(); })
+  .then(j => { info = j; showScores(); })
+  .catch(() => { $("status").textContent = "Add the web_models folder to turn on estimates."; })
+  .finally(buildForm);
+</script>
+</body>
+</html>
